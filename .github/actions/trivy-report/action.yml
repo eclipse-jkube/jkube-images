@@ -1,0 +1,71 @@
+name: Trivy Vulnerability Report and SBOM
+description: Run Trivy vulnerability scan, generate CycloneDX SBOM, write job summary, and upload artifacts
+
+inputs:
+  image-ref:
+    description: Container image reference to scan
+    required: true
+  file-prefix:
+    description: Output filename prefix for Trivy report and SBOM files
+    required: true
+  artifact-name:
+    description: Name of the uploaded GitHub Actions artifact
+    required: true
+  severity:
+    description: Comma-separated list of vulnerability severities to report
+    required: false
+    default: 'CRITICAL,HIGH'
+  image-label:
+    description: Label displayed in the workflow job summary heading
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Trivy vulnerability report
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      env:
+        TRIVY_DB_REPOSITORY: 'public.ecr.aws/aquasecurity/trivy-db,ghcr.io/aquasecurity/trivy-db'
+      with:
+        image-ref: ${{ inputs.image-ref }}
+        severity: ${{ inputs.severity }}
+        ignore-unfixed: true
+        exit-code: '0'
+        format: 'json'
+        output: '${{ inputs.file-prefix }}.trivy-report.json'
+    - name: Generate SBOM
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.image-ref }}
+        format: 'cyclonedx'
+        output: '${{ inputs.file-prefix }}.sbom.json'
+    - name: Trivy scan summary
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        REPORT_FILE: ${{ inputs.file-prefix }}.trivy-report.json
+        IMAGE_LABEL: ${{ inputs.image-label }}
+      with:
+        script: |
+          const fs = require('fs');
+          const {REPORT_FILE, IMAGE_LABEL} = process.env;
+          if (!fs.existsSync(REPORT_FILE)) return;
+          const data = JSON.parse(fs.readFileSync(REPORT_FILE, 'utf8'));
+          const vulns = (data.Results || []).flatMap(r => r.Vulnerabilities || []);
+          const critical = vulns.filter(v => v.Severity === 'CRITICAL');
+          const high = vulns.filter(v => v.Severity === 'HIGH');
+          const summary = core.summary
+            .addHeading(`${IMAGE_LABEL}: ${critical.length} critical, ${high.length} high`, 3);
+          if (critical.length + high.length > 0) {
+            summary.addTable([
+              [{data: 'CVE', header: true}, {data: 'Severity', header: true}, {data: 'Package', header: true}, {data: 'Installed', header: true}, {data: 'Fixed', header: true}],
+              ...critical.concat(high).map(v => [v.VulnerabilityID, v.Severity, v.PkgName, v.InstalledVersion, v.FixedVersion || 'N/A'])
+            ]);
+          }
+          await summary.write();
+    - name: Upload Trivy report and SBOM
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          ${{ inputs.file-prefix }}.trivy-report.json
+          ${{ inputs.file-prefix }}.sbom.json
